@@ -24,6 +24,31 @@ const camera = new THREE.PerspectiveCamera(
 );
 camera.position.z = 8.5;
 
+// ---------- Large Instrument CPM Readout (Corner) ----------
+const readoutEl = document.createElement("div");
+readoutEl.id = "cpmReadout";
+readoutEl.style.cssText = [
+  "position:fixed",
+  "right:24px",
+  "bottom:22px",
+  "z-index:20",
+  "pointer-events:none",
+  "text-align:right",
+  "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
+  "color:#f4d39c",
+  "text-shadow:0 2px 14px rgba(0,0,0,0.85)",
+  "line-height:1",
+  "user-select:none",
+].join(";");
+readoutEl.innerHTML = [
+  '<div style="font-size:11px;letter-spacing:0.18em;opacity:0.72;margin-bottom:4px;">CPM · J305</div>',
+  '<div id="cpmValue" style="font-size:76px;font-weight:700;font-variant-numeric:tabular-nums;">19</div>',
+  '<div id="cpmMeta" style="font-size:12px;opacity:0.78;margin-top:6px;font-variant-numeric:tabular-nums;">~0.12 uSv/h · SIM</div>',
+].join("");
+document.body.appendChild(readoutEl);
+const cpmValueEl = document.getElementById("cpmValue");
+const cpmMetaEl = document.getElementById("cpmMeta");
+
 // ---------- Fallback Source (before camera starts) ----------
 const fallbackCanvas = document.createElement("canvas");
 fallbackCanvas.width = 320;
@@ -37,14 +62,17 @@ let videoEl = null;
 let activeTex = fallbackTex;
 let sourceAspect = 4 / 3;
 
-// ---------- Shaders (Circular Cloud-Chamber Shockwave) ----------
+// ---------- Shaders (Multi-Center Cloud-Chamber Shockwaves) ----------
 const vertexShader = /* glsl */ `
   uniform float uTime;
   uniform float uImpulse;
+  uniform float uImpulseB;
+  uniform float uAgitation;
   uniform float uCpm;
   uniform float uPixelRatio;
   uniform float uChamberRadius;
   uniform vec2 uShockCenter;
+  uniform vec2 uShockCenterB;
 
   attribute vec2 aUv;
   attribute vec3 aRandom;
@@ -54,6 +82,13 @@ const vertexShader = /* glsl */ `
   varying float vEnergy;
   varying float vRimFade;
 
+  float shockField(vec2 p, vec2 center, float imp, vec3 rnd) {
+    vec2 toPt = p - center;
+    float dist = length(toPt) + 0.001;
+    float wave = exp(-abs(dist - imp * 4.8) * 0.78);
+    return imp * (0.35 + wave * 1.45) * (0.45 + 0.55 * rnd.z);
+  }
+
   void main() {
     vUv = aUv;
 
@@ -61,26 +96,32 @@ const vertexShader = /* glsl */ `
     float rNorm = length(pos.xy) / max(0.001, uChamberRadius);
     vRimFade = 1.0 - smoothstep(0.84, 1.02, rNorm);
 
-    vec2 toPt = pos.xy - uShockCenter;
-    float dist = length(toPt) + 0.001;
-    vec2 radial = toPt / dist;
+    // Sustained agitation scales strongly from 19 CPM baseline to 127+ Am-241
+    float ag = clamp(uAgitation, 0.0, 2.2);
+    float shimmerFreq = 1.4 + ag * 3.2;
+    pos.x += sin(uTime * shimmerFreq + aRandom.x * 16.0) * (0.03 + ag * 0.14);
+    pos.y += cos(uTime * (shimmerFreq * 1.22) + aRandom.y * 16.0) * (0.03 + ag * 0.14);
 
-    // Subtle ambient background shimmer from CPM (~19 baseline -> 127+ Am-241)
-    float ambient = clamp((uCpm - 10.0) / 50.0, 0.05, 1.6);
-    pos.x += sin(uTime * 1.4 + aRandom.x * 12.0) * 0.04 * ambient;
-    pos.y += cos(uTime * 1.7 + aRandom.y * 12.0) * 0.04 * ambient;
+    vec2 dirA = normalize(pos.xy - uShockCenter + vec2(1e-4));
+    vec2 dirB = normalize(pos.xy - uShockCenterB + vec2(1e-4));
 
-    // Click shockwave: stronger near the hit, still tears across the chamber
-    float wave = exp(-abs(dist - uImpulse * 5.2) * 0.72);
-    float upset = uImpulse * (0.45 + wave * 1.35) * (0.5 + 0.5 * aRandom.z);
+    float sA = shockField(pos.xy, uShockCenter, uImpulse, aRandom);
+    float sB = shockField(pos.xy, uShockCenterB, uImpulseB, aRandom.yzx);
 
-    pos.xy += radial * upset * 2.1 + aRandom.xy * upset * 1.35;
-    pos.z += (aRandom.z * 2.0 + wave * 1.6) * uImpulse;
+    // Continuous micro-ionizations across the chamber at high CPM
+    float cell = sin(pos.x * 2.4 + uTime * (2.5 + ag * 5.0) + aRandom.x * 6.28)
+               * cos(pos.y * 2.4 - uTime * (2.1 + ag * 4.5) + aRandom.y * 6.28);
+    float micro = max(0.0, cell) * ag * 0.28 * aRandom.z;
 
-    vEnergy = clamp(upset * 0.8 + ambient * 0.15, 0.0, 1.0);
+    float upset = sA + sB + micro;
+
+    pos.xy += dirA * sA * 1.85 + dirB * sB * 1.65 + aRandom.xy * upset * 1.25;
+    pos.z += (sA + sB) * 1.45 + aRandom.z * (uImpulse + uImpulseB + ag * 0.65);
+
+    vEnergy = clamp(upset * 0.72 + ag * 0.18, 0.0, 1.0);
 
     vec4 mv = modelViewMatrix * vec4(pos, 1.0);
-    gl_PointSize = aSize * uPixelRatio * (1.0 + upset * 1.6) * (9.0 / max(1.5, -mv.z));
+    gl_PointSize = aSize * uPixelRatio * (1.0 + upset * 1.35) * (9.0 / max(1.5, -mv.z));
     gl_PointSize = clamp(gl_PointSize, 1.0, 64.0);
     gl_Position = projectionMatrix * mv;
   }
@@ -99,8 +140,8 @@ const fragmentShader = /* glsl */ `
     float mask = smoothstep(0.5, 0.15, d);
 
     vec3 col = texture2D(uVideo, vUv).rgb;
-    vec3 ember = vec3(0.95, 0.62, 0.25);
-    col = mix(col, mix(col, ember, 0.55), vEnergy * 0.65);
+    vec3 ember = vec3(0.98, 0.62, 0.22);
+    col = mix(col, mix(col, ember, 0.65), clamp(vEnergy * 0.75, 0.0, 0.85));
 
     gl_FragColor = vec4(col, mask * vRimFade * (0.78 + 0.22 * vEnergy));
   }
@@ -138,7 +179,6 @@ function buildParticles(count = 46000) {
   const diameter = 9.2;
   const radius = diameter * 0.5;
 
-  // Slightly denser grid so the inscribed circle still has ~36k particles
   const side = Math.round(Math.sqrt(count / (Math.PI * 0.25)));
   const positions = [];
   const uvs = [];
@@ -153,7 +193,6 @@ function buildParticles(count = 46000) {
       const dy = ny * 2 - 1;
       if (dx * dx + dy * dy > 1.0) continue;
 
-      // Map circular coordinates onto the centered webcam aspect window
       const aspectScale = sourceAspect >= 1 ? 1 / sourceAspect : sourceAspect;
       const uvX = 0.5 + dx * 0.5 * (sourceAspect >= 1 ? aspectScale : 1.0);
       const uvY = 0.5 + dy * 0.5 * (sourceAspect < 1 ? aspectScale : 1.0);
@@ -175,10 +214,13 @@ function buildParticles(count = 46000) {
     uniforms: {
       uTime: { value: 0 },
       uImpulse: { value: 0 },
+      uImpulseB: { value: 0 },
+      uAgitation: { value: 0.12 },
       uCpm: { value: 19 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
       uChamberRadius: { value: radius },
       uShockCenter: { value: new THREE.Vector2(0, 0) },
+      uShockCenterB: { value: new THREE.Vector2(1.2, -0.8) },
       uVideo: { value: activeTex },
     },
     vertexShader,
@@ -395,9 +437,28 @@ window.addEventListener("keydown", (e) => {
 
 // ---------- Animation Loop ----------
 let impulse = 0;
+let impulseB = 0;
+let slotToggle = false;
 let lastSimMs = 0;
 let nextBeepAtMs = 0;
+let nextDisturbanceAtMs = 0;
 const clock = new THREE.Clock();
+
+function triggerShock(strength = 1.0) {
+  const angle = Math.random() * Math.PI * 2;
+  const dist = Math.sqrt(Math.random()) * 3.4;
+  const cx = Math.cos(angle) * dist;
+  const cy = Math.sin(angle) * dist;
+
+  slotToggle = !slotToggle;
+  if (slotToggle) {
+    material.uniforms.uShockCenter.value.set(cx, cy);
+    impulse = Math.min(2.2, impulse + strength);
+  } else {
+    material.uniforms.uShockCenterB.value.set(cx, cy);
+    impulseB = Math.min(2.2, impulseB + strength);
+  }
+}
 
 function drawFallback(t) {
   fallbackCtx.fillStyle = "#12100e";
@@ -435,7 +496,6 @@ function animate() {
   const cpm = typeof bridge.vars.cpm === "number" ? bridge.vars.cpm : 19;
   const smoothCpm =
     typeof bridge.smooth.cpm === "number" ? bridge.smooth.cpm : cpm;
-  const cpmScale = Math.min(1.6, Math.max(0.25, smoothCpm / 19));
 
   const ticks = bridge.consumePulseTicks() + manualBurstQueue;
   manualBurstQueue = 0;
@@ -443,34 +503,42 @@ function animate() {
   if (ticks > 0) {
     const capped = Math.min(ticks, 8);
     totalClicks += capped;
-    impulse = Math.min(1.85, impulse + capped * 0.16 * Math.min(1.4, cpmScale));
-
-    const angle = Math.random() * Math.PI * 2;
-    const dist = Math.sqrt(Math.random()) * 3.4;
-    material.uniforms.uShockCenter.value.set(
-      Math.cos(angle) * dist,
-      Math.sin(angle) * dist,
-    );
-
+    triggerShock(Math.min(1.6, 0.55 + capped * 0.18));
     playBeep(smoothCpm);
   }
 
-  // Rate-driven beeping so high CPM (e.g. 127+ Am-241) sounds noticeably faster
-  const effectiveRate = Math.max(1, smoothCpm);
-  const clicksPerSec = Math.min(22, Math.max(0.35, effectiveRate / 6));
-  const intervalMs = 1000 / clicksPerSec;
+  // Map beep rate directly to CPM (e.g. 19 CPM -> ~0.32/s, 127 CPM -> ~2.1/s, scaled for speaker clarity)
+  const effectiveCpm = Math.max(0, smoothCpm);
+  const clicksPerSec = Math.min(20, Math.max(0.1, (effectiveCpm / 60) * 1.4));
+  const beepIntervalMs = 1000 / clicksPerSec;
   if (nowMs >= nextBeepAtMs) {
-    nextBeepAtMs = nowMs + intervalMs * (0.7 + Math.random() * 0.6);
-    playBeep(smoothCpm);
+    nextBeepAtMs = nowMs + beepIntervalMs * (0.6 + Math.random() * 0.8);
+    playBeep(effectiveCpm);
   }
 
-  // Spring-like decay back to the webcam chamber
-  impulse = Math.max(0, impulse - dt * 1.15);
+  // Map disturbance count/frequency to CPM so 127+ CPM visibly tears the cloud
+  const disturbancesPerSec = Math.min(
+    10,
+    Math.max(0.15, (effectiveCpm / 60) * 1.2),
+  );
+  const shockIntervalMs = 1000 / disturbancesPerSec;
+  if (nowMs >= nextDisturbanceAtMs) {
+    nextDisturbanceAtMs =
+      nowMs + shockIntervalMs * (0.55 + Math.random() * 0.9);
+    const strength = Math.min(1.4, 0.25 + effectiveCpm / 160);
+    triggerShock(strength);
+  }
+
+  const agitation = Math.min(2.0, Math.max(0.05, (effectiveCpm - 10) / 85));
+  impulse = Math.max(0, impulse - dt * 1.25);
+  impulseB = Math.max(0, impulseB - dt * 1.25);
 
   if (!videoEl) drawFallback(t);
 
   material.uniforms.uTime.value = t;
   material.uniforms.uImpulse.value = impulse;
+  material.uniforms.uImpulseB.value = impulseB;
+  material.uniforms.uAgitation.value = agitation;
   material.uniforms.uCpm.value = smoothCpm;
   material.uniforms.uVideo.value = activeTex;
 
@@ -479,6 +547,11 @@ function animate() {
   if (chamberRing) chamberRing.rotation.y = rotY;
 
   renderer.render(scene, camera);
+
+  const approxUsVh = (effectiveCpm / 153.8).toFixed(2);
+  const modeLabel = bridge.isConnected ? "LIVE" : "SIM";
+  cpmValueEl.textContent = String(Math.round(cpm));
+  cpmMetaEl.textContent = `~${approxUsVh} uSv/h · ${modeLabel}`;
 
   hudEl.textContent = `J305 CPM: ${cpm} (smooth ${smoothCpm.toFixed(1)}) | Clicks: ${totalClicks} | Space: test pulse`;
 }
