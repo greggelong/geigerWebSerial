@@ -31,12 +31,13 @@ fallbackCanvas.height = 240;
 const fallbackCtx = fallbackCanvas.getContext("2d");
 const fallbackTex = new THREE.CanvasTexture(fallbackCanvas);
 fallbackTex.colorSpace = THREE.SRGBColorSpace;
+fallbackTex.flipY = false;
 
 let videoEl = null;
 let activeTex = fallbackTex;
 let sourceAspect = 4 / 3;
 
-// ---------- Shaders (Circular Cloud-Chamber Particles) ----------
+// ---------- Shaders (Circular Cloud-Chamber Shockwave) ----------
 const vertexShader = /* glsl */ `
   uniform float uTime;
   uniform float uImpulse;
@@ -64,8 +65,8 @@ const vertexShader = /* glsl */ `
     float dist = length(toPt) + 0.001;
     vec2 radial = toPt / dist;
 
-    // Subtle ambient background shimmer from CPM (~19 baseline)
-    float ambient = clamp((uCpm - 10.0) / 50.0, 0.05, 1.2);
+    // Subtle ambient background shimmer from CPM (~19 baseline -> 127+ Am-241)
+    float ambient = clamp((uCpm - 10.0) / 50.0, 0.05, 1.6);
     pos.x += sin(uTime * 1.4 + aRandom.x * 12.0) * 0.04 * ambient;
     pos.y += cos(uTime * 1.7 + aRandom.y * 12.0) * 0.04 * ambient;
 
@@ -158,7 +159,6 @@ function buildParticles(count = 46000) {
       const uvY = 0.5 + dy * 0.5 * (sourceAspect < 1 ? aspectScale : 1.0);
 
       positions.push(dx * radius, dy * radius, 0);
-      //uvs.push(1.0 - uvX, 1.0 - uvY); // mirrored selfie UV
       uvs.push(1.0 - uvX, uvY); // mirrored selfie UV, right-side up
       randoms.push(Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random());
       sizes.push(1.6 + Math.random() * 2.2);
@@ -200,39 +200,54 @@ function buildParticles(count = 46000) {
 
 buildParticles();
 
-// ---------- Web Audio Geiger Clicks ----------
+// ---------- Web Audio Speaker-Safe Beep Bus ----------
 let audioCtx = null;
+let masterGain = null;
+let compressor = null;
 let clicksEnabled = false;
 let totalClicks = 0;
 
-function playClick() {
+function ensureAudioBus() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  compressor = audioCtx.createDynamicsCompressor();
+  compressor.threshold.value = -18;
+  compressor.knee.value = 18;
+  compressor.ratio.value = 6;
+  compressor.attack.value = 0.003;
+  compressor.release.value = 0.08;
+
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.35;
+
+  compressor.connect(masterGain).connect(audioCtx.destination);
+}
+
+function playBeep(cpmRate = 19) {
   if (!clicksEnabled) return;
-  if (!audioCtx)
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  ensureAudioBus();
   if (audioCtx.state === "suspended") audioCtx.resume();
 
   const now = audioCtx.currentTime;
-  const len = Math.floor(audioCtx.sampleRate * 0.012);
-  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
-  const ch = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) {
-    ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.16));
-  }
+  const highRate = Math.min(1, Math.max(0, (cpmRate - 19) / 140));
+  const dur = 0.011 - highRate * 0.004;
+  const baseFreq = 1150 + highRate * 750 + (Math.random() - 0.5) * 180;
 
-  const src = audioCtx.createBufferSource();
-  src.buffer = buf;
+  const osc = audioCtx.createOscillator();
+  osc.type = "sine";
+  osc.frequency.setValueAtTime(baseFreq, now);
+  osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.28, now + dur);
 
-  const filter = audioCtx.createBiquadFilter();
-  filter.type = "bandpass";
-  filter.frequency.setValueAtTime(2200 + Math.random() * 1600, now);
-  filter.Q.setValueAtTime(3.0, now);
+  const env = audioCtx.createGain();
+  const peak = 0.14 - highRate * 0.05;
+  env.gain.setValueAtTime(0.0001, now);
+  env.gain.linearRampToValueAtTime(peak, now + 0.0015);
+  env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
-  const gain = audioCtx.createGain();
-  gain.gain.setValueAtTime(0.22, now);
-  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.012);
-
-  src.connect(filter).connect(gain).connect(audioCtx.destination);
-  src.start(now);
+  osc.connect(env).connect(compressor);
+  osc.start(now);
+  osc.stop(now + dur + 0.002);
 }
 
 // ---------- Camera Start ----------
@@ -306,7 +321,7 @@ audioBtn.addEventListener("click", () => {
   clicksEnabled = !clicksEnabled;
   audioBtn.classList.toggle("active", clicksEnabled);
   audioBtn.textContent = clicksEnabled ? "Clicks: ON" : "Clicks: OFF";
-  if (clicksEnabled) playClick();
+  if (clicksEnabled) playBeep(19);
 });
 
 const autoHideBtn = document.getElementById("autoHideBtn");
@@ -381,6 +396,7 @@ window.addEventListener("keydown", (e) => {
 // ---------- Animation Loop ----------
 let impulse = 0;
 let lastSimMs = 0;
+let nextBeepAtMs = 0;
 const clock = new THREE.Clock();
 
 function drawFallback(t) {
@@ -401,11 +417,11 @@ function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
+  const nowMs = performance.now();
 
   if (!bridge.isConnected && simEnabled) {
-    const now = performance.now();
-    if (now - lastSimMs >= 50) {
-      lastSimMs = now;
+    if (nowMs - lastSimMs >= 50) {
+      lastSimMs = nowMs;
       const ticks = Math.random() < 0.016 ? (Math.random() < 0.15 ? 2 : 1) : 0;
       const simCpm = Math.round(
         19 + Math.sin(t * 0.4) * 3 + (Math.random() * 4 - 2),
@@ -416,13 +432,18 @@ function animate() {
     bridge.updateSmoothing();
   }
 
+  const cpm = typeof bridge.vars.cpm === "number" ? bridge.vars.cpm : 19;
+  const smoothCpm =
+    typeof bridge.smooth.cpm === "number" ? bridge.smooth.cpm : cpm;
+  const cpmScale = Math.min(1.6, Math.max(0.25, smoothCpm / 19));
+
   const ticks = bridge.consumePulseTicks() + manualBurstQueue;
   manualBurstQueue = 0;
 
   if (ticks > 0) {
     const capped = Math.min(ticks, 8);
     totalClicks += capped;
-    impulse = Math.min(1.6, impulse + capped * 0.24);
+    impulse = Math.min(1.85, impulse + capped * 0.16 * Math.min(1.4, cpmScale));
 
     const angle = Math.random() * Math.PI * 2;
     const dist = Math.sqrt(Math.random()) * 3.4;
@@ -431,19 +452,22 @@ function animate() {
       Math.sin(angle) * dist,
     );
 
-    for (let i = 0; i < capped; i++) {
-      setTimeout(playClick, i * 18);
-    }
+    playBeep(smoothCpm);
+  }
+
+  // Rate-driven beeping so high CPM (e.g. 127+ Am-241) sounds noticeably faster
+  const effectiveRate = Math.max(1, smoothCpm);
+  const clicksPerSec = Math.min(22, Math.max(0.35, effectiveRate / 6));
+  const intervalMs = 1000 / clicksPerSec;
+  if (nowMs >= nextBeepAtMs) {
+    nextBeepAtMs = nowMs + intervalMs * (0.7 + Math.random() * 0.6);
+    playBeep(smoothCpm);
   }
 
   // Spring-like decay back to the webcam chamber
   impulse = Math.max(0, impulse - dt * 1.15);
 
   if (!videoEl) drawFallback(t);
-
-  const cpm = typeof bridge.vars.cpm === "number" ? bridge.vars.cpm : 19;
-  const smoothCpm =
-    typeof bridge.smooth.cpm === "number" ? bridge.smooth.cpm : cpm;
 
   material.uniforms.uTime.value = t;
   material.uniforms.uImpulse.value = impulse;
