@@ -36,12 +36,13 @@ let videoEl = null;
 let activeTex = fallbackTex;
 let sourceAspect = 4 / 3;
 
-// ---------- Shaders (Click-Upset Webcam Particles) ----------
+// ---------- Shaders (Circular Cloud-Chamber Particles) ----------
 const vertexShader = /* glsl */ `
   uniform float uTime;
   uniform float uImpulse;
   uniform float uCpm;
   uniform float uPixelRatio;
+  uniform float uChamberRadius;
   uniform vec2 uShockCenter;
 
   attribute vec2 aUv;
@@ -50,11 +51,15 @@ const vertexShader = /* glsl */ `
 
   varying vec2 vUv;
   varying float vEnergy;
+  varying float vRimFade;
 
   void main() {
     vUv = aUv;
 
     vec3 pos = position;
+    float rNorm = length(pos.xy) / max(0.001, uChamberRadius);
+    vRimFade = 1.0 - smoothstep(0.84, 1.02, rNorm);
+
     vec2 toPt = pos.xy - uShockCenter;
     float dist = length(toPt) + 0.001;
     vec2 radial = toPt / dist;
@@ -64,12 +69,12 @@ const vertexShader = /* glsl */ `
     pos.x += sin(uTime * 1.4 + aRandom.x * 12.0) * 0.04 * ambient;
     pos.y += cos(uTime * 1.7 + aRandom.y * 12.0) * 0.04 * ambient;
 
-    // Click shockwave: stronger near the hit, still tears across the portrait
-    float wave = exp(-abs(dist - uImpulse * 6.5) * 0.65);
+    // Click shockwave: stronger near the hit, still tears across the chamber
+    float wave = exp(-abs(dist - uImpulse * 5.2) * 0.72);
     float upset = uImpulse * (0.45 + wave * 1.35) * (0.5 + 0.5 * aRandom.z);
 
-    pos.xy += radial * upset * 2.4 + aRandom.xy * upset * 1.6;
-    pos.z += (aRandom.z * 2.2 + wave * 1.8) * uImpulse;
+    pos.xy += radial * upset * 2.1 + aRandom.xy * upset * 1.35;
+    pos.z += (aRandom.z * 2.0 + wave * 1.6) * uImpulse;
 
     vEnergy = clamp(upset * 0.8 + ambient * 0.15, 0.0, 1.0);
 
@@ -84,65 +89,87 @@ const fragmentShader = /* glsl */ `
   uniform sampler2D uVideo;
   varying vec2 vUv;
   varying float vEnergy;
+  varying float vRimFade;
 
   void main() {
     vec2 c = gl_PointCoord - 0.5;
     float d = length(c);
-    if (d > 0.5) discard;
+    if (d > 0.5 || vRimFade <= 0.01) discard;
     float mask = smoothstep(0.5, 0.15, d);
 
     vec3 col = texture2D(uVideo, vUv).rgb;
     vec3 ember = vec3(0.95, 0.62, 0.25);
     col = mix(col, mix(col, ember, 0.55), vEnergy * 0.65);
 
-    gl_FragColor = vec4(col, mask * (0.78 + 0.22 * vEnergy));
+    gl_FragColor = vec4(col, mask * vRimFade * (0.78 + 0.22 * vEnergy));
   }
 `;
 
 let points = null;
 let material = null;
+let chamberRing = null;
 
-function buildParticles(count = 36000) {
-  const aspect = sourceAspect;
-  const planeH = 9.5;
-  const planeW = planeH * aspect;
+function buildChamberRing(radius) {
+  if (chamberRing) {
+    scene.remove(chamberRing);
+    chamberRing.geometry.dispose();
+    chamberRing.material.dispose();
+  }
+  const segments = 160;
+  const pts = [];
+  for (let i = 0; i < segments; i++) {
+    const a = (i / segments) * Math.PI * 2;
+    pts.push(
+      new THREE.Vector3(Math.cos(a) * radius, Math.sin(a) * radius, 0.05),
+    );
+  }
+  const geo = new THREE.BufferGeometry().setFromPoints(pts);
+  const mat = new THREE.LineBasicMaterial({
+    color: 0xe0943e,
+    transparent: true,
+    opacity: 0.42,
+  });
+  chamberRing = new THREE.LineLoop(geo, mat);
+  scene.add(chamberRing);
+}
 
-  const rows = Math.round(Math.sqrt(count / aspect));
-  const cols = Math.round(rows * aspect);
-  const actual = rows * cols;
+function buildParticles(count = 46000) {
+  const diameter = 9.2;
+  const radius = diameter * 0.5;
 
-  const positions = new Float32Array(actual * 3);
-  const uvs = new Float32Array(actual * 2);
-  const randoms = new Float32Array(actual * 3);
-  const sizes = new Float32Array(actual);
+  // Slightly denser grid so the inscribed circle still has ~36k particles
+  const side = Math.round(Math.sqrt(count / (Math.PI * 0.25)));
+  const positions = [];
+  const uvs = [];
+  const randoms = [];
+  const sizes = [];
 
-  let ptr = 0;
-  for (let gy = 0; gy < rows; gy++) {
-    for (let gx = 0; gx < cols; gx++) {
-      const u = (gx + 0.5) / cols;
-      const v = (gy + 0.5) / rows;
+  for (let gy = 0; gy < side; gy++) {
+    for (let gx = 0; gx < side; gx++) {
+      const nx = (gx + 0.5) / side;
+      const ny = (gy + 0.5) / side;
+      const dx = nx * 2 - 1;
+      const dy = ny * 2 - 1;
+      if (dx * dx + dy * dy > 1.0) continue;
 
-      positions[ptr * 3 + 0] = (u - 0.5) * planeW;
-      positions[ptr * 3 + 1] = (0.5 - v) * planeH;
-      positions[ptr * 3 + 2] = 0;
+      // Map circular coordinates onto the centered webcam aspect window
+      const aspectScale = sourceAspect >= 1 ? 1 / sourceAspect : sourceAspect;
+      const uvX = 0.5 + dx * 0.5 * (sourceAspect >= 1 ? aspectScale : 1.0);
+      const uvY = 0.5 + dy * 0.5 * (sourceAspect < 1 ? aspectScale : 1.0);
 
-      uvs[ptr * 2 + 0] = 1.0 - u; // mirrored selfie UV
-      uvs[ptr * 2 + 1] = 1.0 - v;
-
-      randoms[ptr * 3 + 0] = Math.random() * 2 - 1;
-      randoms[ptr * 3 + 1] = Math.random() * 2 - 1;
-      randoms[ptr * 3 + 2] = Math.random();
-
-      sizes[ptr] = 1.6 + Math.random() * 2.2;
-      ptr++;
+      positions.push(dx * radius, dy * radius, 0);
+      //uvs.push(1.0 - uvX, 1.0 - uvY); // mirrored selfie UV
+      uvs.push(1.0 - uvX, uvY); // mirrored selfie UV, right-side up
+      randoms.push(Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random());
+      sizes.push(1.6 + Math.random() * 2.2);
     }
   }
 
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute("aUv", new THREE.BufferAttribute(uvs, 2));
-  geo.setAttribute("aRandom", new THREE.BufferAttribute(randoms, 3));
-  geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("aUv", new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute("aRandom", new THREE.Float32BufferAttribute(randoms, 3));
+  geo.setAttribute("aSize", new THREE.Float32BufferAttribute(sizes, 1));
 
   material = new THREE.ShaderMaterial({
     uniforms: {
@@ -150,6 +177,7 @@ function buildParticles(count = 36000) {
       uImpulse: { value: 0 },
       uCpm: { value: 19 },
       uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+      uChamberRadius: { value: radius },
       uShockCenter: { value: new THREE.Vector2(0, 0) },
       uVideo: { value: activeTex },
     },
@@ -167,6 +195,7 @@ function buildParticles(count = 36000) {
   }
   points = new THREE.Points(geo, material);
   scene.add(points);
+  buildChamberRing(radius);
 }
 
 buildParticles();
@@ -387,23 +416,27 @@ function animate() {
     bridge.updateSmoothing();
   }
 
-  let ticks = bridge.consumePulseTicks() + manualBurstQueue;
+  const ticks = bridge.consumePulseTicks() + manualBurstQueue;
   manualBurstQueue = 0;
 
   if (ticks > 0) {
     const capped = Math.min(ticks, 8);
     totalClicks += capped;
     impulse = Math.min(1.6, impulse + capped * 0.24);
+
+    const angle = Math.random() * Math.PI * 2;
+    const dist = Math.sqrt(Math.random()) * 3.4;
     material.uniforms.uShockCenter.value.set(
-      (Math.random() - 0.5) * 7,
-      (Math.random() - 0.5) * 5,
+      Math.cos(angle) * dist,
+      Math.sin(angle) * dist,
     );
+
     for (let i = 0; i < capped; i++) {
       setTimeout(playClick, i * 18);
     }
   }
 
-  // Spring-like decay back to the webcam portrait
+  // Spring-like decay back to the webcam chamber
   impulse = Math.max(0, impulse - dt * 1.15);
 
   if (!videoEl) drawFallback(t);
@@ -417,7 +450,10 @@ function animate() {
   material.uniforms.uCpm.value = smoothCpm;
   material.uniforms.uVideo.value = activeTex;
 
-  points.rotation.y = Math.sin(t * 0.15) * 0.08;
+  const rotY = Math.sin(t * 0.15) * 0.08;
+  points.rotation.y = rotY;
+  if (chamberRing) chamberRing.rotation.y = rotY;
+
   renderer.render(scene, camera);
 
   hudEl.textContent = `J305 CPM: ${cpm} (smooth ${smoothCpm.toFixed(1)}) | Clicks: ${totalClicks} | Space: test pulse`;
