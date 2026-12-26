@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>J305 Webcam Particle Upset — Serial Bridge</title>
+    <style>
+        :root {
+            --bg: #0b0a09;
+            --panel: rgba(18, 15, 12, 0.9);
+            --border: #473d32;
+            --fg: #ebe2d0;
+            --accent: #e0943e;
+        }
+
+        *,
+        *::before,
+        *::after {
+            box-sizing: border-box;
+        }
+
+        html,
+        body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            background: var(--bg);
+            color: var(--fg);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            overflow: hidden;
+        }
+
+        canvas {
+            display: block;
+        }
+
+        #topHoverZone {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 18px;
+            z-index: 9;
+        }
+
+        #bar {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            z-index: 10;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            align-items: center;
+            padding: 10px 14px;
+            background: var(--panel);
+            border-bottom: 1px solid var(--border);
+            font-size: 12px;
+            backdrop-filter: blur(6px);
+            transition: opacity 0.25s ease, transform 0.25s ease;
+        }
+
+        body.ui-hidden #bar {
+            opacity: 0;
+            transform: translateY(-100%);
+            pointer-events: none;
+        }
+
+        select,
+        input,
+        button,
+        label.btn {
+            background: #1a1612;
+            color: var(--fg);
+            border: 1px solid var(--border);
+            padding: 6px 10px;
+            font-family: inherit;
+            font-size: 12px;
+            border-radius: 3px;
+        }
+
+        button,
+        label.btn {
+            cursor: pointer;
+        }
+
+        button:hover:not(:disabled),
+        label.btn:hover {
+            border-color: var(--accent);
+            color: var(--accent);
+        }
+
+        button:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+
+        button.active {
+            border-color: var(--accent);
+            color: var(--accent);
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        #status {
+            margin-left: auto;
+            color: var(--accent);
+            font-size: 11px;
+        }
+
+        #hud {
+            position: fixed;
+            left: 14px;
+            bottom: 12px;
+            z-index: 10;
+            font-size: 12px;
+            color: rgba(235, 226, 208, 0.78);
+            pointer-events: none;
+        }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+        }
+      }
+    </script>
+    <script src="./serialBridge.js"></script>
+</head>
+
+<body>
+    <div id="topHoverZone" aria-hidden="true"></div>
+    <div id="bar">
+        <select id="boardSelect" title="Microcontroller preset">
+            <option value="ESP32" data-baud="115200">ESP32</option>
+            <option value="Arduino Uno R3" data-baud="115200" selected>Arduino Uno R3</option>
+            <option value="Arduino Uno R4" data-baud="115200">Arduino Uno R4</option>
+        </select>
+
+        <select id="baudSelect" title="Serial baud rate">
+            <option value="9600">9600</option>
+            <option value="57600">57600</option>
+            <option value="115200" selected>115200</option>
+            <option value="custom">Custom...</option>
+        </select>
+        <input id="customBaud" type="number" placeholder="Baud" style="width: 76px; display: none" />
+
+        <input id="varNamesInput" type="text" value="pulse, cpm" style="width: 140px" />
+        <button id="applyNamesBtn">Set Vars</button>
+
+        <label class="btn">
+            Load JSON
+            <input id="configFileInput" type="file" accept=".json,application/json" />
+        </label>
+        <button id="exportJsonBtn">Save JSON</button>
+
+        <button id="camBtn">Start Camera</button>
+        <button id="simToggleBtn" class="active">Demo Sim: ON</button>
+        <button id="audioBtn">Clicks: OFF</button>
+        <button id="autoHideBtn">Auto-Hide: OFF</button>
+        <button id="connectBtn">Connect Serial</button>
+        <button id="disconnectBtn" disabled>Disconnect</button>
+        <span id="status">Ready (Demo Sim active)</span>
+    </div>
+
+    <div id="hud">J305 CPM: -- | Clicks: 0 | Space: test pulse</div>
+
+    <script type="module" src="./app.js"></script>
+</body>
+
+</html>

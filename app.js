@@ -1,0 +1,433 @@
+import * as THREE from "three";
+
+const bridge = new window.SerialBridge({
+  board: "Arduino Uno R3",
+  baudRate: 115200,
+  names: ["pulse", "cpm"],
+  smoothing: 0.25,
+});
+
+// ---------- Renderer / Scene / Camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x0b0a09, 1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  60,
+  window.innerWidth / window.innerHeight,
+  0.1,
+  100,
+);
+camera.position.z = 8.5;
+
+// ---------- Fallback Source (before camera starts) ----------
+const fallbackCanvas = document.createElement("canvas");
+fallbackCanvas.width = 320;
+fallbackCanvas.height = 240;
+const fallbackCtx = fallbackCanvas.getContext("2d");
+const fallbackTex = new THREE.CanvasTexture(fallbackCanvas);
+fallbackTex.colorSpace = THREE.SRGBColorSpace;
+
+let videoEl = null;
+let activeTex = fallbackTex;
+let sourceAspect = 4 / 3;
+
+// ---------- Shaders (Click-Upset Webcam Particles) ----------
+const vertexShader = /* glsl */ `
+  uniform float uTime;
+  uniform float uImpulse;
+  uniform float uCpm;
+  uniform float uPixelRatio;
+  uniform vec2 uShockCenter;
+
+  attribute vec2 aUv;
+  attribute vec3 aRandom;
+  attribute float aSize;
+
+  varying vec2 vUv;
+  varying float vEnergy;
+
+  void main() {
+    vUv = aUv;
+
+    vec3 pos = position;
+    vec2 toPt = pos.xy - uShockCenter;
+    float dist = length(toPt) + 0.001;
+    vec2 radial = toPt / dist;
+
+    // Subtle ambient background shimmer from CPM (~19 baseline)
+    float ambient = clamp((uCpm - 10.0) / 50.0, 0.05, 1.2);
+    pos.x += sin(uTime * 1.4 + aRandom.x * 12.0) * 0.04 * ambient;
+    pos.y += cos(uTime * 1.7 + aRandom.y * 12.0) * 0.04 * ambient;
+
+    // Click shockwave: stronger near the hit, still tears across the portrait
+    float wave = exp(-abs(dist - uImpulse * 6.5) * 0.65);
+    float upset = uImpulse * (0.45 + wave * 1.35) * (0.5 + 0.5 * aRandom.z);
+
+    pos.xy += radial * upset * 2.4 + aRandom.xy * upset * 1.6;
+    pos.z += (aRandom.z * 2.2 + wave * 1.8) * uImpulse;
+
+    vEnergy = clamp(upset * 0.8 + ambient * 0.15, 0.0, 1.0);
+
+    vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+    gl_PointSize = aSize * uPixelRatio * (1.0 + upset * 1.6) * (9.0 / max(1.5, -mv.z));
+    gl_PointSize = clamp(gl_PointSize, 1.0, 64.0);
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+
+const fragmentShader = /* glsl */ `
+  uniform sampler2D uVideo;
+  varying vec2 vUv;
+  varying float vEnergy;
+
+  void main() {
+    vec2 c = gl_PointCoord - 0.5;
+    float d = length(c);
+    if (d > 0.5) discard;
+    float mask = smoothstep(0.5, 0.15, d);
+
+    vec3 col = texture2D(uVideo, vUv).rgb;
+    vec3 ember = vec3(0.95, 0.62, 0.25);
+    col = mix(col, mix(col, ember, 0.55), vEnergy * 0.65);
+
+    gl_FragColor = vec4(col, mask * (0.78 + 0.22 * vEnergy));
+  }
+`;
+
+let points = null;
+let material = null;
+
+function buildParticles(count = 36000) {
+  const aspect = sourceAspect;
+  const planeH = 9.5;
+  const planeW = planeH * aspect;
+
+  const rows = Math.round(Math.sqrt(count / aspect));
+  const cols = Math.round(rows * aspect);
+  const actual = rows * cols;
+
+  const positions = new Float32Array(actual * 3);
+  const uvs = new Float32Array(actual * 2);
+  const randoms = new Float32Array(actual * 3);
+  const sizes = new Float32Array(actual);
+
+  let ptr = 0;
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      const u = (gx + 0.5) / cols;
+      const v = (gy + 0.5) / rows;
+
+      positions[ptr * 3 + 0] = (u - 0.5) * planeW;
+      positions[ptr * 3 + 1] = (0.5 - v) * planeH;
+      positions[ptr * 3 + 2] = 0;
+
+      uvs[ptr * 2 + 0] = 1.0 - u; // mirrored selfie UV
+      uvs[ptr * 2 + 1] = 1.0 - v;
+
+      randoms[ptr * 3 + 0] = Math.random() * 2 - 1;
+      randoms[ptr * 3 + 1] = Math.random() * 2 - 1;
+      randoms[ptr * 3 + 2] = Math.random();
+
+      sizes[ptr] = 1.6 + Math.random() * 2.2;
+      ptr++;
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute("aUv", new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute("aRandom", new THREE.BufferAttribute(randoms, 3));
+  geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+
+  material = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uImpulse: { value: 0 },
+      uCpm: { value: 19 },
+      uPixelRatio: { value: Math.min(window.devicePixelRatio, 2) },
+      uShockCenter: { value: new THREE.Vector2(0, 0) },
+      uVideo: { value: activeTex },
+    },
+    vertexShader,
+    fragmentShader,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+  });
+
+  if (points) {
+    scene.remove(points);
+    points.geometry.dispose();
+    points.material.dispose();
+  }
+  points = new THREE.Points(geo, material);
+  scene.add(points);
+}
+
+buildParticles();
+
+// ---------- Web Audio Geiger Clicks ----------
+let audioCtx = null;
+let clicksEnabled = false;
+let totalClicks = 0;
+
+function playClick() {
+  if (!clicksEnabled) return;
+  if (!audioCtx)
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+
+  const now = audioCtx.currentTime;
+  const len = Math.floor(audioCtx.sampleRate * 0.012);
+  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) {
+    ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (len * 0.16));
+  }
+
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = "bandpass";
+  filter.frequency.setValueAtTime(2200 + Math.random() * 1600, now);
+  filter.Q.setValueAtTime(3.0, now);
+
+  const gain = audioCtx.createGain();
+  gain.gain.setValueAtTime(0.22, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.012);
+
+  src.connect(filter).connect(gain).connect(audioCtx.destination);
+  src.start(now);
+}
+
+// ---------- Camera Start ----------
+async function startCamera() {
+  if (videoEl) return;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: {
+      width: { ideal: 640 },
+      height: { ideal: 480 },
+      facingMode: "user",
+    },
+    audio: false,
+  });
+  videoEl = document.createElement("video");
+  videoEl.playsInline = true;
+  videoEl.muted = true;
+  videoEl.srcObject = stream;
+  await videoEl.play();
+
+  sourceAspect = videoEl.videoWidth / videoEl.videoHeight || 4 / 3;
+  activeTex = new THREE.VideoTexture(videoEl);
+  activeTex.colorSpace = THREE.SRGBColorSpace;
+  buildParticles();
+}
+
+// ---------- Bridge UI Wiring ----------
+const statusEl = document.getElementById("status");
+const hudEl = document.getElementById("hud");
+const boardSelect = document.getElementById("boardSelect");
+const baudSelect = document.getElementById("baudSelect");
+const customBaud = document.getElementById("customBaud");
+const varNamesInput = document.getElementById("varNamesInput");
+const barEl = document.getElementById("bar");
+const topHoverZone = document.getElementById("topHoverZone");
+
+bridge.addStatusListener((msg) => {
+  statusEl.textContent = msg;
+});
+
+function getBaud() {
+  return baudSelect.value === "custom"
+    ? Number(customBaud.value) || 115200
+    : Number(baudSelect.value);
+}
+
+baudSelect.addEventListener("change", () => {
+  customBaud.style.display =
+    baudSelect.value === "custom" ? "inline-block" : "none";
+});
+
+document.getElementById("applyNamesBtn").addEventListener("click", () => {
+  bridge.setVariableNames(varNamesInput.value.split(","));
+});
+
+document.getElementById("camBtn").addEventListener("click", () => {
+  startCamera().catch((err) => {
+    statusEl.textContent = `Camera error: ${err.message}`;
+  });
+});
+
+let simEnabled = true;
+const simBtn = document.getElementById("simToggleBtn");
+simBtn.addEventListener("click", () => {
+  simEnabled = !simEnabled;
+  simBtn.classList.toggle("active", simEnabled);
+  simBtn.textContent = simEnabled ? "Demo Sim: ON" : "Demo Sim: OFF";
+});
+
+const audioBtn = document.getElementById("audioBtn");
+audioBtn.addEventListener("click", () => {
+  clicksEnabled = !clicksEnabled;
+  audioBtn.classList.toggle("active", clicksEnabled);
+  audioBtn.textContent = clicksEnabled ? "Clicks: ON" : "Clicks: OFF";
+  if (clicksEnabled) playClick();
+});
+
+const autoHideBtn = document.getElementById("autoHideBtn");
+let autoHide = false;
+let hideTimer = null;
+const scheduleHide = () => {
+  clearTimeout(hideTimer);
+  if (!autoHide) return;
+  hideTimer = setTimeout(() => {
+    if (!barEl.contains(document.activeElement))
+      document.body.classList.add("ui-hidden");
+  }, 400);
+};
+autoHideBtn.addEventListener("click", () => {
+  autoHide = !autoHide;
+  autoHideBtn.classList.toggle("active", autoHide);
+  autoHideBtn.textContent = autoHide ? "Auto-Hide: ON" : "Auto-Hide: OFF";
+  if (autoHide) scheduleHide();
+  else document.body.classList.remove("ui-hidden");
+});
+topHoverZone.addEventListener("pointerenter", () => {
+  clearTimeout(hideTimer);
+  document.body.classList.remove("ui-hidden");
+});
+barEl.addEventListener("pointerleave", scheduleHide);
+
+const connectBtn = document.getElementById("connectBtn");
+const disconnectBtn = document.getElementById("disconnectBtn");
+connectBtn.addEventListener("click", async () => {
+  bridge.board = boardSelect.value;
+  bridge.setVariableNames(varNamesInput.value.split(","));
+  const ok = await bridge.connect(getBaud());
+  if (ok) {
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = false;
+  }
+});
+disconnectBtn.addEventListener("click", async () => {
+  await bridge.disconnect();
+  connectBtn.disabled = false;
+  disconnectBtn.disabled = true;
+});
+
+document.getElementById("exportJsonBtn").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(bridge.toConfigObject(), null, 2)], {
+    type: "application/json",
+  });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "serial-config-j305.json";
+  a.click();
+});
+
+document
+  .getElementById("configFileInput")
+  .addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    bridge.applyConfig(JSON.parse(await file.text()));
+    varNamesInput.value = bridge.names.join(", ");
+    e.target.value = "";
+  });
+
+let manualBurstQueue = 0;
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space") {
+    e.preventDefault();
+    manualBurstQueue += 3;
+  }
+});
+
+// ---------- Animation Loop ----------
+let impulse = 0;
+let lastSimMs = 0;
+const clock = new THREE.Clock();
+
+function drawFallback(t) {
+  fallbackCtx.fillStyle = "#12100e";
+  fallbackCtx.fillRect(0, 0, fallbackCanvas.width, fallbackCanvas.height);
+  fallbackCtx.strokeStyle = "rgba(224, 148, 62, 0.35)";
+  for (let i = 0; i < 12; i++) {
+    const y = (t * 28 + i * 24) % fallbackCanvas.height;
+    fallbackCtx.beginPath();
+    fallbackCtx.moveTo(0, y);
+    fallbackCtx.lineTo(fallbackCanvas.width, y);
+    fallbackCtx.stroke();
+  }
+  fallbackTex.needsUpdate = true;
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  if (!bridge.isConnected && simEnabled) {
+    const now = performance.now();
+    if (now - lastSimMs >= 50) {
+      lastSimMs = now;
+      const ticks = Math.random() < 0.016 ? (Math.random() < 0.15 ? 2 : 1) : 0;
+      const simCpm = Math.round(
+        19 + Math.sin(t * 0.4) * 3 + (Math.random() * 4 - 2),
+      );
+      bridge.setSimulatedValues([ticks, simCpm]);
+    }
+  } else {
+    bridge.updateSmoothing();
+  }
+
+  let ticks = bridge.consumePulseTicks() + manualBurstQueue;
+  manualBurstQueue = 0;
+
+  if (ticks > 0) {
+    const capped = Math.min(ticks, 8);
+    totalClicks += capped;
+    impulse = Math.min(1.6, impulse + capped * 0.24);
+    material.uniforms.uShockCenter.value.set(
+      (Math.random() - 0.5) * 7,
+      (Math.random() - 0.5) * 5,
+    );
+    for (let i = 0; i < capped; i++) {
+      setTimeout(playClick, i * 18);
+    }
+  }
+
+  // Spring-like decay back to the webcam portrait
+  impulse = Math.max(0, impulse - dt * 1.15);
+
+  if (!videoEl) drawFallback(t);
+
+  const cpm = typeof bridge.vars.cpm === "number" ? bridge.vars.cpm : 19;
+  const smoothCpm =
+    typeof bridge.smooth.cpm === "number" ? bridge.smooth.cpm : cpm;
+
+  material.uniforms.uTime.value = t;
+  material.uniforms.uImpulse.value = impulse;
+  material.uniforms.uCpm.value = smoothCpm;
+  material.uniforms.uVideo.value = activeTex;
+
+  points.rotation.y = Math.sin(t * 0.15) * 0.08;
+  renderer.render(scene, camera);
+
+  hudEl.textContent = `J305 CPM: ${cpm} (smooth ${smoothCpm.toFixed(1)}) | Clicks: ${totalClicks} | Space: test pulse`;
+}
+animate();
+
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if (material)
+    material.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio, 2);
+});
